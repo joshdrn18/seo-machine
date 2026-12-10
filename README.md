@@ -72,3 +72,7 @@ The audit endpoint accepts HTTP/HTTPS public website URLs, rejects local/private
 Enable monitoring inside a project. The Worker Cron handler runs every 15 minutes and checks projects whose next check is due. Each project's configured interval is 6, 12, or 24 hours. History records expire after 30 days.
 
 Monitoring is not active until the updated Worker is deployed and the Cron trigger is visible in Cloudflare.
+
+## v2.0
+
+Local search appearance tools, bounded JSON, account rate limits, real KV/DO health checks, bounded history sampling, and regression checks. History and admin analytics are bounded samples rather than exhaustive counts. Monitoring schedule remains disabled until fair scheduling and production verification are completed.

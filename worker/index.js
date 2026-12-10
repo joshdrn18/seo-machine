@@ -1,7 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
+function safeEqual(a,b){if(typeof a!=="string"||typeof b!=="string"||a.length!==b.length)return false;let diff=0;for(let i=0;i<a.length;i++)diff|=a.charCodeAt(i)^b.charCodeAt(i);return diff===0}
 const reply = (data, status, headers) => new Response(JSON.stringify(data), {status:status || 200,headers:Object.assign({"content-type":"application/json; charset=utf-8","cache-control":"no-store"},headers || {})});
+async function boundedJson(request,max=16384){if(Number(request.headers.get("content-length"))>max||!request.body)return null;const reader=request.body.getReader(),parts=[];let n=0;try{for(;;){const {done,value}=await reader.read();if(done)break;n+=value.byteLength;if(n>max){await reader.cancel();return null}parts.push(value)}return JSON.parse(await new Blob(parts).text())}catch{return null}finally{reader.releaseLock()}}
 function blocked(host) {
-  const h=host.toLowerCase();
+  const h=host.toLowerCase().replace(/\.$/,"");if(/^\d+(?:\.\d+){3}$/.test(h)||/\.(?:test|invalid|example|lan|home|onion)$/.test(h))return true;
   if(h==="localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) return true;
   if(/^([0-9]{1,3}\.){3}[0-9]{1,3}$/.test(h)) {
     const p=h.split(".").map(Number);
@@ -13,8 +15,8 @@ function blocked(host) {
 function parseUrl(value) {
   let u; try { u=new URL(value); } catch(e) { throw new Error("Enter a valid website URL."); }
   if(u.protocol!=="https:"&&u.protocol!=="http:") throw new Error("Only HTTP and HTTPS websites are supported.");
-  if(u.username||u.password||blocked(u.hostname)) throw new Error("This host is not allowed.");
-  return u;
+  if(u.username||u.password||u.port||blocked(u.hostname)) throw new Error("This host is not allowed.");
+  u.hash="";return u;
 }
 function extract(html, regex) { const m=regex.exec(html); return m ? m[1].replace(/<[^>]*>/g," ").replace(/&amp;/gi,"&").replace(/&nbsp;/gi," ").replace(/&quot;/gi,'"').replace(/&#39;/gi,"'").replace(/\s+/g," ").trim() : ""; }
 function attr(tag,name){const m=tag.match(new RegExp("\\b"+name+"\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s>]+))","i"));return m?(m[1]??m[2]??m[3]??"").trim():"";}
@@ -107,7 +109,7 @@ async function inspectCrawlFiles(target){
   return {robots,sitemap};
 }
 async function inspectInternalLinks(html,target){
-  const tags=html.match(/<a\\b[^>]*>/gi)||[],seen=new Set(),urls=[];
+  const tags=html.match(/<a\b[^>]*>/gi)||[],seen=new Set(),urls=[];
   for(const tag of tags){
     const href=attr(tag,"href");if(!href||href.startsWith("#")||/^(mailto:|tel:|javascript:|data:)/i.test(href))continue;
     try{const u=new URL(href,target);if(u.origin!==target.origin||!/^https?:$/.test(u.protocol))continue;u.hash="";if(u.href===target.href||seen.has(u.href))continue;seen.add(u.href);urls.push(u);if(urls.length>=8)break;}catch{}
@@ -119,7 +121,7 @@ async function inspectInternalLinks(html,target){
   return {checked:checked.length,broken:checked.filter(x=>x.broken).slice(0,8),tested:checked};
 }
 async function doAudit(request,env,user) {
-  const body=await request.json().catch(()=>null);
+  const body=await boundedJson(request);
   if(!body||typeof body.url!=="string"||body.url.length>2048) return reply({error:"Provide a website URL."},400);
   const targetKeyword=typeof body.keyword==="string"?body.keyword.trim().slice(0,100):"";
   let target; try { target=parseUrl(body.url); } catch(e) { return reply({error:e.message},400); }
@@ -130,19 +132,19 @@ async function doAudit(request,env,user) {
       const location=response.headers.get("location");
       if(!location) return reply({error:"Redirect did not include a destination."},422);
       const next=parseUrl(new URL(location,target).href);
-      if(next.hostname!==target.hostname) return reply({error:"Cross-domain redirects are not followed. Audit the destination URL directly."},422);
+      if(next.hostname!==target.hostname|| (target.protocol==="https:"&&next.protocol!=="https:")) return reply({error:"Cross-domain redirects are not followed. Audit the destination URL directly."},422);
       target=next;
       response=await fetch(target.href,{redirect:"manual",signal:AbortSignal.timeout(12000),headers:{"user-agent":"SEOMachineBot/1.0","accept":"text/html,application/xhtml+xml"}});
     }
   } catch(e) { return reply({error:"Could not fetch this website or the request timed out."},502); }
-  if(!(response.headers.get("content-type")||"").includes("text/html")) return reply({error:"The URL did not return an HTML page."},422);
+  if(!/^(text\/html|application\/xhtml\+xml)(?:;|$)/i.test(response.headers.get("content-type")||"")) return reply({error:"The URL did not return an HTML page."},422);
   const reader=response.body&&response.body.getReader(); let html="",size=0;
-  if(reader) { const decoder=new TextDecoder(); while(true) { const part=await reader.read(); if(part.done) break; size+=part.value.byteLength; if(size>1048576) { await reader.cancel(); return reply({error:"Page exceeds the 1 MB audit limit."},413); } html+=decoder.decode(part.value,{stream:true}); } }
+  if(reader) { const decoder=new TextDecoder(); while(true) { const part=await reader.read(); if(part.done) break; size+=part.value.byteLength; if(size>1048576) { await reader.cancel(); return reply({error:"Page exceeds the 1 MB audit limit."},413); } html+=decoder.decode(part.value,{stream:true}); } html+=decoder.decode(); }
   const [crawlFiles,internalLinks]=await Promise.all([inspectCrawlFiles(target),inspectInternalLinks(html,target)]);
   const audit=analyze(html,target,response.status,response.headers,{...crawlFiles,internalLinks},targetKeyword);
   audit.ownerId=user.id; audit.ownerEmail=user.email;
   audit.id=crypto.randomUUID();
-  try { await env.AUDITS.put("audit:"+audit.checkedAt+":"+audit.id,JSON.stringify(audit),{expirationTtl:2592000}); } catch(e) { return reply({error:"Audit completed but could not be saved. Please retry."},503); }
+  try { await env.AUDITS.put("audit:"+audit.checkedAt+":"+audit.id,JSON.stringify(audit),{expirationTtl:2592000,metadata:{ownerId:user.id}}); } catch(e) { return reply({error:"Audit completed but could not be saved. Please retry."},503); }
   return reply({audit:audit});
 }
 
@@ -153,7 +155,7 @@ async function fetchCompetitorPage(value,keyword){
   try{response=await fetch(target.href,{redirect:"manual",signal:AbortSignal.timeout(9000),headers:{"user-agent":"SEOMachineBot/1.2","accept":"text/html,application/xhtml+xml"}});}catch{throw new Error("Could not fetch "+target.hostname+" (timeout or network error).");}
   if([301,302,303,307,308].includes(response.status)){
     const loc=response.headers.get("location");if(!loc)throw new Error(target.hostname+" returned a redirect without a destination.");
-    const next=parseUrl(new URL(loc,target).href);if(next.hostname!==target.hostname)throw new Error("Cross-domain redirect blocked for "+target.hostname+".");target=next;
+    const next=parseUrl(new URL(loc,target).href);if(next.hostname!==target.hostname||(target.protocol==="https:"&&next.protocol!=="https:"))throw new Error("Cross-domain redirect blocked for "+target.hostname+".");target=next;
     response=await fetch(target.href,{redirect:"manual",signal:AbortSignal.timeout(9000),headers:{"user-agent":"SEOMachineBot/1.2","accept":"text/html,application/xhtml+xml"}});
   }
   if(!response.ok)throw new Error(target.hostname+" returned HTTP "+response.status+".");
@@ -171,7 +173,7 @@ async function fetchCompetitorPage(value,keyword){
   return {url:target.href,hostname:target.hostname,status:response.status,title,description:desc,h1:h1.slice(0,3),wordCount:words.length,headingCount:hs.length,keywordMatches:matches,keywordPresent:!!key&&lower.includes(key),keywordInTitle:!!key&&title.toLowerCase().includes(key),keywordInH1:!!key&&h1.join(" ").toLowerCase().includes(key)};
 }
 async function competitorAnalysis(request,user){
-  const body=await request.json().catch(()=>null);
+  const body=await boundedJson(request);
   if(!body||typeof body.url!=="string"||!Array.isArray(body.competitors))return reply({error:"Provide a primary URL and competitor URL list."},400);
   const keyword=typeof body.keyword==="string"?body.keyword.trim().replace(/\s+/g," ").slice(0,100):"";
   if(body.competitors.length<1||body.competitors.length>3)return reply({error:"Add between 1 and 3 competitor URLs."},400);
@@ -225,8 +227,16 @@ export class AuthDirectory extends DurableObject {
           created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_activity_created ON activity(created_at DESC);
+        CREATE TABLE IF NOT EXISTS rate_limits (bucket TEXT NOT NULL, window INTEGER NOT NULL, hits INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(bucket,window));
+        CREATE INDEX IF NOT EXISTS idx_rate_window ON rate_limits(window);
       `);
     });
+  }
+  takeLimit(bucket,limit,seconds=600) {
+    const window=Math.floor(Date.now()/1000/seconds)*seconds;
+    this.ctx.storage.sql.exec("DELETE FROM rate_limits WHERE window<?",Math.floor(Date.now()/1000)-172800);
+    const row=this.ctx.storage.sql.exec("INSERT INTO rate_limits(bucket,window,hits) VALUES(?,?,1) ON CONFLICT(bucket,window) DO UPDATE SET hits=hits+1 RETURNING hits",bucket,window).one();
+    return Number(row.hits)<=limit;
   }
   countAccounts() {
     return this.ctx.storage.sql.exec("SELECT COUNT(*) AS total FROM accounts").one().total;
@@ -246,6 +256,7 @@ export class AuthDirectory extends DurableObject {
     return { created: true };
   }
   createSession(session) {
+    this.ctx.storage.sql.exec("DELETE FROM sessions WHERE expires_at<=?",Date.now());
     this.ctx.storage.sql.exec("INSERT INTO sessions (token_hash,user_id,expires_at,created_at) VALUES (?,?,?,?)",session.tokenHash,session.userId,session.expiresAt,session.createdAt);
   }
   getSession(tokenHash) {
@@ -266,6 +277,7 @@ export class AuthDirectory extends DurableObject {
     if(!["active","suspended"].includes(status)) throw new Error("Invalid account status");
     const result=this.ctx.storage.sql.exec("UPDATE accounts SET status=?,updated_at=? WHERE id=? AND role='member'",status,new Date().toISOString(),id);
     if(result.rowsWritten!==1) return false;
+    if(status==="suspended")this.ctx.storage.sql.exec("DELETE FROM sessions WHERE user_id=?",id);
     this.addActivity(id,status==="active"?"account.reactivated":"account.suspended",status==="active"?"Member account reactivated by Super Admin":"Member account suspended by Super Admin");
     return true;
   }
@@ -299,7 +311,7 @@ export default {
     const path=new URL(request.url).pathname;
 
     const auth = env.AUTH.getByName("account-directory");
-    const readBody = async () => request.json().catch(()=>null);
+    const readBody = async () => boundedJson(request);
     const hashText = async value => {
       const bytes = new TextEncoder().encode(value);
       const digest = await crypto.subtle.digest("SHA-256",bytes);
@@ -313,12 +325,16 @@ export default {
     const getUser = async () => {
       const authHeader=request.headers.get("Authorization")||"";
       const token=authHeader.startsWith("Bearer ")?authHeader.slice(7):"";
-      if(!token) return null;
+      if(!/^[a-f0-9]{64}$/.test(token)) return null;
       return auth.getSession(await hashText(token));
     };
     const event = async (userId,action,detail) => auth.addActivity(userId,action,detail);
+    const ip=await hashText(request.headers.get("CF-Connecting-IP")||"unknown");
+    const limited=()=>reply({error:"Request limit reached. Try again later."},429,headers);
     if(path==="/api/auth/status"&&request.method==="GET") return reply({ok:true,setupRequired:(await auth.countAccounts())===0},200,headers);
     if(path==="/api/auth/bootstrap"&&request.method==="POST") {
+      if(await auth.countAccounts()!==0)return reply({error:"Initial admin setup has already been completed."},409,headers);
+      if(!await auth.takeLimit("bootstrap:"+ip,3))return limited();
       const body=await readBody();
       if(!body || typeof body.email!=="string" || typeof body.password!=="string" || body.password.length<12 || body.password.length>128 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email) || body.email.length>254) return reply({error:"Enter a valid email and a password of at least 12 characters."},400,headers);
       const salt=Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");
@@ -329,12 +345,14 @@ export default {
       return reply({ok:true,message:"Super Admin account created."},201,headers);
     }
     if(path==="/api/auth/login"&&request.method==="POST") {
+      if(!await auth.takeLimit("login:"+ip,8))return limited();
       const body=await readBody();
       if(!body || typeof body.email!=="string" || typeof body.password!=="string" || body.password.length>128) return reply({error:"Enter your email and password."},400,headers);
+      if(body.email.length>254||!await auth.takeLimit("login-account:"+await hashText(body.email.trim().toLowerCase()),12))return limited();
       const account=await auth.findByEmail(body.email.trim().toLowerCase());
       if(!account || account.status!=="active") return reply({error:"Email or password is incorrect."},401,headers);
       const computed=await passwordHash(body.password,account.password_salt);
-      if(computed!==account.password_hash) return reply({error:"Email or password is incorrect."},401,headers);
+      if(!safeEqual(computed,account.password_hash)) return reply({error:"Email or password is incorrect."},401,headers);
       const token=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,"0")).join("");
       const now=new Date().toISOString(),expiresAt=Date.now()+7*24*60*60*1000;
       await auth.createSession({tokenHash:await hashText(token),userId:account.id,expiresAt,createdAt:now});
@@ -397,9 +415,9 @@ export default {
       memberProjects.sort((a,b)=>new Date(b.updatedAt||b.createdAt)-new Date(a.updatedAt||a.createdAt));
       const memberAudits=[];
       let cursor;
-      for(let page=0;page<10;page++) {
+      for(let page=0;page<1;page++) {
         const listed=await env.AUDITS.list({prefix:"audit:",limit:1000,...(cursor?{cursor}:{})});
-        const keys=listed.keys||[];
+        const keys=(listed.keys||[]).slice(-30).reverse();
         for(let i=0;i<keys.length;i+=40) {
           const batch=await Promise.all(keys.slice(i,i+40).map(async item=>{
             try { const raw=await env.AUDITS.get(item.name); return raw?JSON.parse(raw):null; } catch(e) { return null; }
@@ -439,9 +457,9 @@ export default {
         if(Number.isFinite(created)&&created>=start){const bucket=dayMap.get(new Date(created).toISOString().slice(0,10));if(bucket)bucket.signups++;}
       }
       let cursor,scanned=0,totalAudits=0;
-      for(let page=0;page<10;page++) {
+      for(let page=0;page<1;page++) {
         const listed=await env.AUDITS.list({prefix:"audit:",limit:1000,...(cursor?{cursor}:{})});
-        const keys=listed.keys||[];
+        const keys=(listed.keys||[]).slice(-30).reverse();
         for(let i=0;i<keys.length;i+=40) {
           const batch=await Promise.all(keys.slice(i,i+40).map(async item=>{try{const raw=await env.AUDITS.get(item.name);return raw?JSON.parse(raw):null}catch(e){return null}}));
           for(const audit of batch) {
@@ -469,9 +487,9 @@ export default {
       const dayMap=new Map(daily.map(x=>[x.date,x]));
       const issueMap=new Map(),sites=new Set();
       let cursor,scanned=0,totalAudits=0,critical=0,warnings=0,scoreTotal=0,scoreCount=0;
-      for(let page=0;page<10;page++) {
+      for(let page=0;page<1;page++) {
         const listed=await env.AUDITS.list({prefix:"audit:",limit:1000,...(cursor?{cursor}:{})});
-        const keys=listed.keys||[];
+        const keys=(listed.keys||[]).slice(-30).reverse();
         for(let i=0;i<keys.length;i+=40) {
           const batch=await Promise.all(keys.slice(i,i+40).map(async item=>{try{const raw=await env.AUDITS.get(item.name);return raw?JSON.parse(raw):null}catch(e){return null}}));
           for(const audit of batch) {
@@ -507,7 +525,7 @@ export default {
       const user=await getUser(); if(!user) return reply({error:"Authentication required."},401,headers); if(user.role!=="super_admin") return reply({error:"Forbidden."},403,headers);
       return reply({events:await auth.listActivity(150)},200,headers);
     }
-    if(path==="/api/health"&&request.method==="GET") return reply({ok:true,service:"SEO Machine API",version:"0.1.0",database:!!env.DB,persistence:!!env.AUDITS},200,headers);
+    if(path==="/api/health"&&request.method==="GET"){let accounts=false,persistence=false;try{await auth.countAccounts();accounts=true}catch{}try{await env.AUDITS.list({limit:1});persistence=true}catch{}return reply({ok:accounts&&persistence,service:"SEO Machine API",version:"2.0.0",database:accounts,persistence,storage:"KV + SQLite Durable Object",checks:{accounts,persistence}},accounts&&persistence?200:503,headers)}
 
     if(path.startsWith("/api/projects/")&&path.endsWith("/monitor-history")&&request.method==="GET") {
       const user=await getUser(); if(!user) return reply({error:"Authentication required."},401,headers);
@@ -568,9 +586,9 @@ export default {
     if(path==="/api/score-history"&&request.method==="GET") {
       const user=await getUser(); if(!user) return reply({error:"Authentication required."},401,headers);
       const grouped=new Map();let cursor,scanned=0;
-      for(let page=0;page<10;page++) {
+      for(let page=0;page<1;page++) {
         const listed=await env.AUDITS.list({prefix:"audit:",limit:1000,...(cursor?{cursor}:{})});
-        const keys=listed.keys||[];
+        const keys=(listed.keys||[]).slice(-30).reverse();
         for(let i=0;i<keys.length;i+=40) {
           const batch=await Promise.all(keys.slice(i,i+40).map(async item=>{try{const raw=await env.AUDITS.get(item.name);return raw?JSON.parse(raw):null}catch(e){return null}}));
           for(const audit of batch) {
@@ -589,6 +607,7 @@ export default {
     }
     if(path==="/api/competitor-analysis"&&request.method==="POST") {
       const user=await getUser();if(!user)return reply({error:"Authentication required."},401,headers);
+      if(!await auth.takeLimit("competitor:"+user.id,5,86400))return limited();
       const result=await competitorAnalysis(request,user);
       const h=new Headers(result.headers);Object.keys(headers).forEach(k=>h.set(k,headers[k]));
       if(result.status===200)await event(user.id,"competitor.analysis","Compared competitor pages");
@@ -598,9 +617,9 @@ export default {
       const user=await getUser();
       if(!user) return reply({error:"Authentication required."},401,headers);
       const records=[]; let cursor;
-      for(let page=0;page<5;page++) {
+      for(let page=0;page<1;page++) {
         const listed=await env.AUDITS.list({prefix:"audit:",limit:1000,...(cursor?{cursor}:{})});
-        const keys=listed.keys||[];
+        const keys=(listed.keys||[]).slice(-30).reverse();
         for(let i=0;i<keys.length;i+=40) {
           const batch=await Promise.all(keys.slice(i,i+40).map(async item=>{
             try { const raw=await env.AUDITS.get(item.name); return raw?JSON.parse(raw):null; } catch(e) { return null; }
@@ -611,11 +630,12 @@ export default {
         cursor=listed.cursor;
       }
       records.sort((a,b)=>new Date(b.checkedAt)-new Date(a.checkedAt));
-      return reply({audits:records.slice(0,100),count:records.length},200,headers);
+      return reply({audits:records.slice(0,100),count:records.length,historyLimited:true},200,headers);
     }
     if(path==="/api/audit"&&request.method==="POST") {
       const user=await getUser();
       if(!user) return reply({error:"Authentication required."},401,headers);
+      if(!await auth.takeLimit("audit:"+user.id,15,86400))return limited();
       const result=await doAudit(request,env,user);
       if(result.status===200) {
         const payload=await result.clone().json();
@@ -627,18 +647,20 @@ export default {
     return reply({error:"Not found"},404,headers);
     } catch (error) {
       console.error("[SEO Machine API]", new URL(request.url).pathname, error);
-      return reply({error:"Internal server error",diagnostic:String(error?.message || error)},500,headers);
+      return reply({error:"Internal server error",diagnostic:"Check service status or contact the administrator."},500,headers);
     }
   },
   async scheduled(event,env,ctx) {
     ctx.waitUntil((async()=>{
       let cursor;
-      for(let page=0;page<10;page++) {
-        const listed=await env.AUDITS.list({prefix:"project:",limit:500,...(cursor?{cursor}:{})});
+      let monitored=0;
+      for(let page=0;page<1;page++) {
+        const listed=await env.AUDITS.list({prefix:"project:",limit:15,...(cursor?{cursor}:{})});
         for(const item of listed.keys||[]) {
           if(item.name.split(":").length!==3) continue;
           let project; try { const raw=await env.AUDITS.get(item.name); if(!raw) continue; project=JSON.parse(raw); } catch(e) { continue; }
           if(!project.monitoringEnabled||project.status!=="active"||!project.nextCheckAt||new Date(project.nextCheckAt).getTime()>Date.now()) continue;
+          if(monitored>=5)break;monitored++;
           let result={ok:false,httpStatus:null,error:"Connection failed or timed out"};
           try {
             const target=parseUrl(project.url);
